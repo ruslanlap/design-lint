@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.98"
 description = "Fast Rust linter for design system rules in TSX/JSX and CSS/SCSS files"
 license = "MIT"
+readme = "README.md"
+keywords = ["lint", "linter", "design-system", "tailwind", "css"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = ["/.github", "/npm", "/scripts", "/action.yml", "/CLAUDE.md"]
 repository = "https://github.com/ruslanlap/design-lint"
 
 [dependencies]
@@ -18,5 +22,12 @@ oxc_span = "0.161"
 oxc_syntax = "0.161"
 rayon = "1"
 regex = "1"
+serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

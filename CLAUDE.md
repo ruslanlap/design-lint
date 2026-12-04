@@ -18,7 +18,7 @@ cargo fmt && cargo clippy --all-targets -- -D warnings   # CI runs fmt --check, 
 
 Toolchain: edition 2024, and the `oxc_*` 0.161 crates require **rustc ≥ 1.98** (declared as `rust-version`); an older toolchain fails at dependency resolution — run `rustup update stable`. `Cargo.lock` is committed; CI uses `--locked`.
 
-CLI exit codes: `0` no issues, `1` issues found, `2` config read/parse error. Output is `file:line:col [rule] message` plus a `help:` line, sorted by file/line/col.
+CLI exit codes: `0` no issues, `1` issues found, `2` config read/parse error. `--format text|json|sarif|github` selects the output (rendered by `report::render`); text is `file:line:col [rule] message` plus a `help:` line, sorted by file/line/col. For non-text formats stdout holds only the report and the summary goes to stderr.
 
 ## Architecture
 
@@ -29,7 +29,7 @@ Three modules wired together by `src/main.rs`:
 - **`checker.rs`** — `check_file` dispatches by extension:
   - **CSS/SCSS**: regex-only scan for `raw-colors` (no parsing) over text where comments are first blanked out by `mask_css_comments` (`/* */`, plus `//` for `.scss` only), preserving byte offsets. No other rule applies to stylesheets.
   - **JS/TS**: parse with `oxc_parser`, then walk the AST with the `JsxLinter` visitor (`oxc_ast_visit::Visit`). Parse errors are ignored; whatever AST oxc recovers is linted.
-- **`report.rs`** — `Diagnostic` struct (`rule` is a `&'static str` kebab-case ID) and the plain-text printer.
+- **`report.rs`** — `Diagnostic` struct (`rule` is a `&'static str` kebab-case ID), the `Format` enum and one renderer per format. New rules must also be added to the `RULES` table there (SARIF rule metadata).
 
 ### How the JSX visitor works
 
@@ -47,3 +47,7 @@ Three modules wired together by `src/main.rs`:
 3. Add a unit test in `checker.rs`'s `tests` module and document the rule + config section in README.md and `design-lint.toml`.
 
 Regexes are compiled once via `OnceLock` helper functions (`hex_color_re`, etc.); follow that pattern since files are linted in parallel.
+
+## Distribution (outside `src/`)
+
+Release assets are raw binaries named `design-lint-<target>[.exe]` plus a `.sha256` file each (no archives). Three consumers depend on that naming and must change together: `.github/workflows/release.yml` (matrix `asset`), `scripts/install.sh` (also used by `action.yml`), and `npm/lib/platform.js`. The npm package is published as `design-lint-cli` (the name `design-lint` is taken on npm) and downloads the binary for its own version in `postinstall`. `DESIGN_LINT_BASE_URL` overrides the download location in both installers, which is how to test them locally against a `python3 -m http.server`. Tags `vX.Y.Z` must match `Cargo.toml` and `npm/package.json` (checked in the release workflow).

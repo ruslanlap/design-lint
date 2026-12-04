@@ -38,10 +38,62 @@ prop_value = "primary"
 max_per_component = 1
 ```
 
+## Install
+
+```bash
+# Prebuilt binary (Linux, macOS, Windows/Git Bash) with checksum verification
+curl -fsSL https://raw.githubusercontent.com/ruslanlap/design-lint/main/scripts/install.sh | bash
+
+# npm / npx (downloads the prebuilt binary; the command is still `design-lint`)
+npx design-lint-cli .
+npm install --save-dev design-lint-cli
+
+# From source (needs Rust 1.98+)
+cargo install design-lint
+```
+
 ## Usage
 
 ```bash
-cargo run -- [PATHS...] --config design-lint.toml
+design-lint [PATHS...] --config design-lint.toml --format text
+```
+
+Exit code is `0` when clean, `1` when issues are found, `2` on a config error.
+
+### Output formats (`--format`)
+
+| Format   | Use it for |
+|----------|------------|
+| `text`   | Terminal (default) |
+| `json`   | Custom tooling |
+| `sarif`  | GitHub code scanning (`github/codeql-action/upload-sarif`) |
+| `github` | Inline annotations on pull requests |
+
+With `json`, `sarif` and `github`, stdout carries only the report; the summary goes to stderr.
+
+## CI integration
+
+### GitHub Action
+
+```yaml
+- uses: actions/checkout@v4
+- uses: ruslanlap/design-lint@v1
+  with:
+    paths: src
+    config: design-lint.toml   # default
+    format: github             # default; annotates the PR diff
+```
+
+Inputs: `paths`, `config`, `format`, `version` (default `latest`), `fail-on-issues` (default `true`).
+
+### pre-commit
+
+```yaml
+repos:
+  - repo: https://github.com/ruslanlap/design-lint
+    rev: v0.1.0
+    hooks:
+      - id: design-lint
 ```
 
 ## Development
@@ -49,3 +101,5 @@ cargo run -- [PATHS...] --config design-lint.toml
 ```bash
 cargo test
 ```
+
+Releases: push a tag `vX.Y.Z` that matches `Cargo.toml` and `npm/package.json`. The workflow builds binaries for 5 targets, creates the GitHub release, and publishes to crates.io / npm when `CARGO_REGISTRY_TOKEN` / `NPM_TOKEN` secrets are set.

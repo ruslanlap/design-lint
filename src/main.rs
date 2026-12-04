@@ -6,6 +6,7 @@ use clap::Parser;
 use config::Config;
 use ignore::WalkBuilder;
 use rayon::prelude::*;
+use report::Format;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,6 +25,10 @@ struct Cli {
     /// Path to design-lint.toml configuration file
     #[arg(short, long, default_value = "design-lint.toml")]
     config: PathBuf,
+
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t = Format::Text)]
+    format: Format,
 }
 
 fn is_supported_file(path: &std::path::Path) -> bool {
@@ -82,14 +87,22 @@ fn main() -> ExitCode {
             .then(a.column.cmp(&b.column))
     });
 
+    // Machine-readable formats must be the only thing on stdout.
+    let machine = cli.format != Format::Text;
+    print!("{}", report::render(cli.format, &diagnostics));
+
     if diagnostics.is_empty() {
-        println!(
+        let msg = format!(
             "design-lint: 0 issues found across {} file(s).",
             files.len()
         );
+        if machine {
+            eprintln!("{msg}");
+        } else {
+            println!("{msg}");
+        }
         ExitCode::SUCCESS
     } else {
-        report::print_diagnostics(&diagnostics);
         eprintln!(
             "\ndesign-lint: {} issue(s) found across {} file(s).",
             diagnostics.len(),
