@@ -2,8 +2,8 @@ use crate::config::Config;
 use crate::report::Diagnostic;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElement,
-    JSXElementName, JSXExpression, JSXOpeningElement, StringLiteral, TemplateLiteral,
+    JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElement, JSXElementName,
+    JSXExpression, JSXOpeningElement, StringLiteral, TemplateLiteral,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -56,14 +56,64 @@ pub fn check_file(path: &Path, source: &str, config: &Config) -> Vec<Diagnostic>
     }
 }
 
+/// Blanks out comments (`/* */`, and `//` when `line_comments` is set) with
+/// spaces, keeping newlines and byte offsets intact so that positions computed
+/// on the masked text are valid for the original source.
+fn mask_css_comments(source: &str, line_comments: bool) -> String {
+    let b = source.as_bytes();
+    let mut out = b.to_vec();
+    let blank = |out: &mut [u8], from: usize, to: usize| {
+        for byte in &mut out[from..to] {
+            if *byte != b'\n' {
+                *byte = b' ';
+            }
+        }
+    };
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            q @ (b'"' | b'\'') => {
+                i += 1;
+                while i < b.len() && b[i] != q && b[i] != b'\n' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let end = source[i + 2..]
+                    .find("*/")
+                    .map_or(b.len(), |e| i + 2 + e + 2);
+                blank(&mut out, i, end);
+                i = end;
+            }
+            // `//` right after `:` is a URL scheme (e.g. `url(http://...)`).
+            b'/' if line_comments
+                && b.get(i + 1) == Some(&b'/')
+                && (i == 0 || b[i - 1] != b':') =>
+            {
+                let end = source[i..].find('\n').map_or(b.len(), |e| i + e);
+                blank(&mut out, i, end);
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| source.to_string())
+}
+
 fn check_css_file(path: &Path, source: &str, config: &Config) -> Vec<Diagnostic> {
     let mut diagnostics = Vec::new();
     if !config.rules.raw_colors.enabled {
         return diagnostics;
     }
 
+    let is_scss = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("scss"));
+    let masked = mask_css_comments(source, is_scss);
+
     if !config.rules.raw_colors.allow_hex {
-        for m in hex_color_re().find_iter(source) {
+        for m in hex_color_re().find_iter(&masked) {
             let (line, column) = offset_to_line_col(source, m.start());
             diagnostics.push(Diagnostic {
                 file: path.to_path_buf(),
@@ -76,7 +126,7 @@ fn check_css_file(path: &Path, source: &str, config: &Config) -> Vec<Diagnostic>
         }
     }
 
-    for m in func_color_re().find_iter(source) {
+    for m in func_color_re().find_iter(&masked) {
         let (line, column) = offset_to_line_col(source, m.start());
         diagnostics.push(Diagnostic {
             file: path.to_path_buf(),
@@ -103,6 +153,7 @@ fn check_js_file(path: &Path, source: &str, config: &Config) -> Vec<Diagnostic> 
         diagnostics: Vec::new(),
         in_class_attr: false,
         scope_counts: vec![HashMap::new()],
+        fn_depth: 0,
     };
 
     visitor.visit_program(&ret.program);
@@ -116,9 +167,27 @@ struct JsxLinter<'a> {
     diagnostics: Vec<Diagnostic>,
     in_class_attr: bool,
     scope_counts: Vec<HashMap<usize, usize>>,
+    /// Function nesting depth. Only the outermost function opens a counting
+    /// scope, so callbacks (e.g. `items.map(() => <Button/>)`) count towards
+    /// the component that contains them.
+    fn_depth: usize,
 }
 
 impl<'a> JsxLinter<'a> {
+    fn enter_fn(&mut self) {
+        if self.fn_depth == 0 {
+            self.scope_counts.push(HashMap::new());
+        }
+        self.fn_depth += 1;
+    }
+
+    fn leave_fn(&mut self) {
+        self.fn_depth -= 1;
+        if self.fn_depth == 0 {
+            self.scope_counts.pop();
+        }
+    }
+
     fn check_raw_colors_in_text(&mut self, text: &str, base_offset: usize) {
         if !self.config.rules.raw_colors.enabled {
             return;
@@ -209,35 +278,33 @@ impl<'a> JsxLinter<'a> {
                 }
             });
 
-            if matched {
-                if let Some(current_scope) = self.scope_counts.last_mut() {
-                    let count = current_scope.entry(idx).or_insert(0);
-                    *count += 1;
-                    if *count > limit.max_per_component {
-                        let (line, column) =
-                            offset_to_line_col(self.source, opening.span.start as usize);
-                        self.diagnostics.push(Diagnostic {
-                            file: self.file.clone(),
-                            line,
-                            column,
-                            rule: "component-limits",
-                            message: format!(
-                                "Exceeded limit for <{} {}=\"{}\"> (found {}, max {})",
-                                limit.component,
-                                limit.prop_name,
-                                limit.prop_value,
-                                *count,
-                                limit.max_per_component
-                            ),
-                            help: format!(
-                                "Use at most {} <{} {}=\"{}\"> per component scope.",
-                                limit.max_per_component,
-                                limit.component,
-                                limit.prop_name,
-                                limit.prop_value
-                            ),
-                        });
-                    }
+            if matched && let Some(current_scope) = self.scope_counts.last_mut() {
+                let count = current_scope.entry(idx).or_insert(0);
+                *count += 1;
+                if *count > limit.max_per_component {
+                    let (line, column) =
+                        offset_to_line_col(self.source, opening.span.start as usize);
+                    self.diagnostics.push(Diagnostic {
+                        file: self.file.clone(),
+                        line,
+                        column,
+                        rule: "component-limits",
+                        message: format!(
+                            "Exceeded limit for <{} {}=\"{}\"> (found {}, max {})",
+                            limit.component,
+                            limit.prop_name,
+                            limit.prop_value,
+                            *count,
+                            limit.max_per_component
+                        ),
+                        help: format!(
+                            "Use at most {} <{} {}=\"{}\"> per component scope.",
+                            limit.max_per_component,
+                            limit.component,
+                            limit.prop_name,
+                            limit.prop_value
+                        ),
+                    });
                 }
             }
         }
@@ -245,16 +312,20 @@ impl<'a> JsxLinter<'a> {
 }
 
 impl<'a> Visit<'a> for JsxLinter<'a> {
-    fn visit_function(&mut self, it: &oxc_ast::ast::Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
-        self.scope_counts.push(HashMap::new());
+    fn visit_function(
+        &mut self,
+        it: &oxc_ast::ast::Function<'a>,
+        flags: oxc_syntax::scope::ScopeFlags,
+    ) {
+        self.enter_fn();
         walk::walk_function(self, it, flags);
-        self.scope_counts.pop();
+        self.leave_fn();
     }
 
     fn visit_arrow_function_expression(&mut self, it: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
-        self.scope_counts.push(HashMap::new());
+        self.enter_fn();
         walk::walk_arrow_function_expression(self, it);
-        self.scope_counts.pop();
+        self.leave_fn();
     }
 
     fn visit_jsx_element(&mut self, it: &JSXElement<'a>) {
@@ -262,26 +333,20 @@ impl<'a> Visit<'a> for JsxLinter<'a> {
     }
 
     fn visit_jsx_opening_element(&mut self, it: &JSXOpeningElement<'a>) {
-        if self.config.rules.raw_html.enabled {
-            if let JSXElementName::Identifier(ident) = &it.name {
-                let tag = ident.name.as_str();
-                if let Some(replacement) = self.config.rules.raw_html.replacements.get(tag) {
-                    let (line, column) = offset_to_line_col(self.source, it.span.start as usize);
-                    self.diagnostics.push(Diagnostic {
-                        file: self.file.clone(),
-                        line,
-                        column,
-                        rule: "raw-html",
-                        message: format!(
-                            "Raw HTML element <{}> should not be used directly",
-                            tag
-                        ),
-                        help: format!(
-                            "Use the design system component <{}> instead.",
-                            replacement
-                        ),
-                    });
-                }
+        if self.config.rules.raw_html.enabled
+            && let JSXElementName::Identifier(ident) = &it.name
+        {
+            let tag = ident.name.as_str();
+            if let Some(replacement) = self.config.rules.raw_html.replacements.get(tag) {
+                let (line, column) = offset_to_line_col(self.source, it.span.start as usize);
+                self.diagnostics.push(Diagnostic {
+                    file: self.file.clone(),
+                    line,
+                    column,
+                    rule: "raw-html",
+                    message: format!("Raw HTML element <{}> should not be used directly", tag),
+                    help: format!("Use the design system component <{}> instead.", replacement),
+                });
             }
         }
 
@@ -321,16 +386,6 @@ impl<'a> Visit<'a> for JsxLinter<'a> {
             self.check_raw_colors_in_text(text, offset);
             if self.in_class_attr {
                 self.check_one_off_values_in_text(text, offset);
-            }
-        }
-        for expr in &it.expressions {
-            if let Expression::StringLiteral(s) = expr {
-                if let Some(text) = s.value.as_str() {
-                    let offset = (s.span.start as usize).saturating_add(1);
-                    if self.in_class_attr {
-                        self.check_one_off_values_in_text(text, offset);
-                    }
-                }
             }
         }
         walk::walk_template_literal(self, it);
@@ -373,6 +428,50 @@ mod tests {
         let css_diags = check_file(Path::new("styles.css"), css, &config);
         assert_eq!(css_diags.len(), 2);
         assert!(css_diags.iter().all(|d| d.rule == "raw-colors"));
+    }
+
+    #[test]
+    fn template_literal_expression_not_reported_twice() {
+        let config = Config::default();
+        let src = r#"export const A = () => <div className={`flex ${"p-[13px]"}`} />;"#;
+        let diags = check_file(Path::new("A.tsx"), src, &config);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+    }
+
+    #[test]
+    fn component_limit_counts_inside_callbacks() {
+        let config = Config::default();
+        let src = r#"
+            export function List({ items }) {
+                return (
+                    <div>
+                        <Button variant="primary">A</Button>
+                        {items.map((i) => <Button variant="primary">{i}</Button>)}
+                    </div>
+                );
+            }
+        "#;
+        let diags = check_file(Path::new("List.tsx"), src, &config);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].rule, "component-limits");
+    }
+
+    #[test]
+    fn component_limit_resets_between_components() {
+        let config = Config::default();
+        let src = r#"
+            export const A = () => <Button variant="primary">A</Button>;
+            export const B = () => <Button variant="primary">B</Button>;
+        "#;
+        assert!(check_file(Path::new("AB.tsx"), src, &config).is_empty());
+    }
+
+    #[test]
+    fn css_comments_are_ignored() {
+        let config = Config::default();
+        let css = "/* old: #ff00aa */\n// rgb(1,2,3)\n.a { color: var(--c); }";
+        let diags = check_file(Path::new("s.scss"), css, &config);
+        assert!(diags.is_empty(), "{diags:?}");
     }
 
     #[test]

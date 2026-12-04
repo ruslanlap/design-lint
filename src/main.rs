@@ -11,7 +11,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser, Debug)]
-#[command(name = "design-lint", version, about = "Fast Rust linter for design system rules")]
+#[command(
+    name = "design-lint",
+    version,
+    about = "Fast Rust linter for design system rules"
+)]
 struct Cli {
     /// Files or directories to lint
     #[arg(default_value = ".")]
@@ -24,7 +28,10 @@ struct Cli {
 
 fn is_supported_file(path: &std::path::Path) -> bool {
     matches!(
-        path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
         Some("tsx" | "jsx" | "ts" | "js" | "css" | "scss")
     )
 }
@@ -76,7 +83,10 @@ fn main() -> ExitCode {
     });
 
     if diagnostics.is_empty() {
-        println!("design-lint: 0 issues found across {} file(s).", files.len());
+        println!(
+            "design-lint: 0 issues found across {} file(s).",
+            files.len()
+        );
         ExitCode::SUCCESS
     } else {
         report::print_diagnostics(&diagnostics);

@@ -30,6 +30,7 @@ impl Default for RawHtmlConfig {
         let mut replacements = HashMap::new();
         replacements.insert("button".to_string(), "Button".to_string());
         replacements.insert("input".to_string(), "Input".to_string());
+        replacements.insert("a".to_string(), "Link".to_string());
         Self {
             enabled: true,
             replacements,
