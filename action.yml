@@ -1,0 +1,50 @@
+name: design-lint
+description: Lint TSX/JSX and CSS/SCSS for design system violations (raw colors, one-off values, raw HTML, component limits).
+author: ruslanlap
+branding:
+  icon: check-circle
+  color: purple
+
+inputs:
+  paths:
+    description: Space-separated files or directories to lint.
+    default: "."
+  config:
+    description: Path to design-lint.toml.
+    default: design-lint.toml
+  format:
+    description: "Output format: text, json, sarif or github (inline PR annotations)."
+    default: github
+  version:
+    description: design-lint version to install (without the leading "v"), or "latest".
+    default: latest
+  fail-on-issues:
+    description: Fail the step when issues are found.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - name: Install design-lint
+      shell: bash
+      env:
+        DESIGN_LINT_VERSION: ${{ inputs.version }}
+        DESIGN_LINT_BIN_DIR: ${{ runner.temp }}/design-lint-bin
+      run: |
+        "${{ github.action_path }}/scripts/install.sh"
+        echo "$DESIGN_LINT_BIN_DIR" >> "$GITHUB_PATH"
+    - name: Run design-lint
+      shell: bash
+      env:
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_FAIL: ${{ inputs.fail-on-issues }}
+      run: |
+        set +e
+        # Word-splitting of INPUT_PATHS is intended.
+        # shellcheck disable=SC2086
+        design-lint $INPUT_PATHS --config "$INPUT_CONFIG" --format "$INPUT_FORMAT"
+        status=$?
+        if [ "$status" -eq 1 ] && [ "$INPUT_FAIL" != "true" ]; then exit 0; fi
+        exit "$status"

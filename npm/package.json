@@ -1,0 +1,17 @@
+{
+  "name": "design-lint-cli",
+  "version": "0.1.0",
+  "description": "Fast Rust linter for design system rules in TSX/JSX and CSS/SCSS files",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ruslanlap/design-lint.git",
+    "directory": "npm"
+  },
+  "homepage": "https://github.com/ruslanlap/design-lint#readme",
+  "keywords": ["lint", "linter", "design-system", "tailwind", "css", "jsx", "tsx", "rust"],
+  "bin": { "design-lint": "bin/design-lint.js" },
+  "scripts": { "postinstall": "node lib/install.js" },
+  "files": ["bin", "lib"],
+  "engines": { "node": ">=18" }
+}

@@ -6,10 +6,18 @@ replacements = { button = "Button", input = "Input", a = "Link" }
 enabled = true
 allow_arbitrary = false
 allowlist = []
+# Strings passed to these functions are checked as class lists.
+class_functions = ["cn", "clsx", "cva", "twMerge", "classnames"]
 
 [rules.raw_colors]
 enabled = true
 allow_hex = false
+# Colors that are always accepted (case/whitespace-insensitive).
+allowlist = []
+
+# Raw color -> token. Listed colors are rewritten by `design-lint --fix`.
+# [rules.raw_colors.tokens]
+# "#21201c" = "var(--color-ink)"
 
 [rules.component_limits]
 enabled = true
@@ -19,3 +27,15 @@ component = "Button"
 prop_name = "variant"
 prop_value = "primary"
 max_per_component = 1
+
+# Opt-in: flag `style={...}` attributes, except objects that only set allowed properties.
+[rules.inline_styles]
+enabled = false
+allow_properties = []
+
+# Forbid importing packages (also matches subpaths, require() and import()).
+[rules.forbidden_imports]
+enabled = true
+# [[rules.forbidden_imports.forbidden]]
+# source = "@mui/material"
+# message = "Use @acme/ui instead."

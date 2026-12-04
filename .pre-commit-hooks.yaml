@@ -1,0 +1,7 @@
+- id: design-lint
+  name: design-lint
+  description: Lint TSX/JSX and CSS/SCSS for design system violations.
+  entry: design-lint
+  language: rust
+  types_or: [tsx, jsx, ts, javascript, css, scss]
+  require_serial: true

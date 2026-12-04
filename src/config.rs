@@ -16,6 +16,8 @@ pub struct RulesConfig {
     pub one_off_values: OneOffValuesConfig,
     pub raw_colors: RawColorsConfig,
     pub component_limits: ComponentLimitsConfig,
+    pub forbidden_imports: ForbiddenImportsConfig,
+    pub inline_styles: InlineStylesConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -30,6 +32,7 @@ impl Default for RawHtmlConfig {
         let mut replacements = HashMap::new();
         replacements.insert("button".to_string(), "Button".to_string());
         replacements.insert("input".to_string(), "Input".to_string());
+        replacements.insert("a".to_string(), "Link".to_string());
         Self {
             enabled: true,
             replacements,
@@ -43,6 +46,8 @@ pub struct OneOffValuesConfig {
     pub enabled: bool,
     pub allow_arbitrary: bool,
     pub allowlist: Vec<String>,
+    /// Functions whose string arguments are class lists, e.g. `cn("p-[13px]")`.
+    pub class_functions: Vec<String>,
 }
 
 impl Default for OneOffValuesConfig {
@@ -51,6 +56,9 @@ impl Default for OneOffValuesConfig {
             enabled: true,
             allow_arbitrary: false,
             allowlist: Vec::new(),
+            class_functions: ["cn", "clsx", "cva", "twMerge", "classnames"]
+                .map(String::from)
+                .to_vec(),
         }
     }
 }
@@ -60,6 +68,10 @@ impl Default for OneOffValuesConfig {
 pub struct RawColorsConfig {
     pub enabled: bool,
     pub allow_hex: bool,
+    /// Colors that are always accepted (case- and whitespace-insensitive).
+    pub allowlist: Vec<String>,
+    /// Raw color -> replacement. Colors listed here are auto-fixed by `--fix`.
+    pub tokens: HashMap<String, String>,
 }
 
 impl Default for RawColorsConfig {
@@ -67,8 +79,41 @@ impl Default for RawColorsConfig {
         Self {
             enabled: true,
             allow_hex: false,
+            allowlist: Vec::new(),
+            tokens: HashMap::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ForbiddenImportsConfig {
+    pub enabled: bool,
+    pub forbidden: Vec<ForbiddenImport>,
+}
+
+impl Default for ForbiddenImportsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            forbidden: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ForbiddenImport {
+    /// Package name; also matches its subpaths (`pkg` forbids `pkg/sub`).
+    pub source: String,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct InlineStylesConfig {
+    pub enabled: bool,
+    /// Style properties that may be set inline, e.g. dynamic `width`.
+    pub allow_properties: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
