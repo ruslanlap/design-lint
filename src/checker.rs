@@ -139,9 +139,9 @@ fn raw_color_diagnostics(
     out
 }
 
-/// Blanks out comments (`/* */`, and `//` when `line_comments` is set) with
-/// spaces, keeping newlines and byte offsets intact so that positions computed
-/// on the masked text are valid for the original source.
+/// Blanks out comments (`/* */`, and `//` when `line_comments` is set) and
+/// `url(...)` arguments with spaces, keeping newlines and byte offsets intact
+/// so that positions computed on the masked text are valid for the original source.
 fn mask_css_comments(source: &str, line_comments: bool) -> String {
     let b = source.as_bytes();
     let mut out = b.to_vec();
@@ -152,15 +152,84 @@ fn mask_css_comments(source: &str, line_comments: bool) -> String {
             }
         }
     };
+    let is_ident_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c >= 0x80;
     let mut i = 0;
     while i < b.len() {
+        // Handle `url(...)` so unquoted URLs like `url(//cdn.example.com/a.png)`
+        // or `url(icon.svg#fff)` are never treated as SCSS `//` comments or hex colors.
+        if i + 4 <= b.len()
+            && b[i..i + 3].eq_ignore_ascii_case(b"url")
+            && b[i + 3] == b'('
+            && (i == 0 || !is_ident_byte(b[i - 1]))
+        {
+            i += 4;
+            // Skip leading whitespace and block comments before deciding quoted vs unquoted.
+            loop {
+                while i < b.len() && b[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                    let end = source[i + 2..]
+                        .find("*/")
+                        .map_or(b.len(), |e| i + 2 + e + 2);
+                    blank(&mut out, i, end);
+                    i = end;
+                } else {
+                    break;
+                }
+            }
+
+            let arg_start = i;
+            if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+                let q = b[i];
+                i += 1;
+                while i < b.len() && b[i] != q && b[i] != b'\n' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                if i < b.len() && b[i] == q {
+                    i += 1;
+                }
+                while i < b.len() && b[i] != b')' {
+                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                        let end = source[i + 2..]
+                            .find("*/")
+                            .map_or(b.len(), |e| i + 2 + e + 2);
+                        i = end;
+                    } else {
+                        i += 1;
+                    }
+                }
+                blank(&mut out, arg_start, i);
+                if i < b.len() && b[i] == b')' {
+                    i += 1;
+                }
+            } else {
+                // Unquoted CSS url token: runs until unescaped `)` or whitespace/newline;
+                // `//` inside it is part of the URL, not an SCSS line comment.
+                while i < b.len() && b[i] != b')' && b[i] != b'\n' {
+                    if b[i] == b'\\' {
+                        i = (i + 2).min(b.len());
+                    } else {
+                        i += 1;
+                    }
+                }
+                blank(&mut out, arg_start, i);
+                if i < b.len() && b[i] == b')' {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
         match b[i] {
             q @ (b'"' | b'\'') => {
                 i += 1;
                 while i < b.len() && b[i] != q && b[i] != b'\n' {
                     i += if b[i] == b'\\' { 2 } else { 1 };
                 }
-                i += 1;
+                if i < b.len() && b[i] == q {
+                    i += 1;
+                }
             }
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 let end = source[i + 2..]
@@ -169,11 +238,7 @@ fn mask_css_comments(source: &str, line_comments: bool) -> String {
                 blank(&mut out, i, end);
                 i = end;
             }
-            // `//` right after `:` is a URL scheme (e.g. `url(http://...)`).
-            b'/' if line_comments
-                && b.get(i + 1) == Some(&b'/')
-                && (i == 0 || b[i - 1] != b':') =>
-            {
+            b'/' if line_comments && b.get(i + 1) == Some(&b'/') => {
                 let end = source[i..].find('\n').map_or(b.len(), |e| i + e);
                 blank(&mut out, i, end);
                 i = end;
@@ -641,6 +706,22 @@ mod tests {
         let css = "/* old: #ff00aa */\n// rgb(1,2,3)\n.a { color: var(--c); }";
         let diags = check_file(Path::new("s.scss"), css, &config);
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    #[test]
+    fn scss_protocol_relative_url_preserves_following_declarations() {
+        let config = Config::default();
+        let scss = ".a { background: url(//cdn.example.com/a.png); color: #fff; } // #000";
+        let diags = check_file(Path::new("s.scss"), scss, &config);
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].rule, "raw-colors");
+        assert!(diags[0].message.contains("#fff"));
+        assert_eq!(diags[0].column, 55);
+
+        let svg_url = ".b { mask: url(icons.svg#fff); background: URL( //cdn.example.com/b.png ); color: rgb(1, 2, 3); }";
+        let svg_diags = check_file(Path::new("b.scss"), svg_url, &config);
+        assert_eq!(svg_diags.len(), 1, "{svg_diags:?}");
+        assert!(svg_diags[0].message.contains("rgb(1, 2, 3)"));
     }
 
     #[test]
