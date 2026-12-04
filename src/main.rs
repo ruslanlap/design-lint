@@ -1,6 +1,8 @@
 mod checker;
 mod config;
+mod fix;
 mod report;
+mod suppress;
 
 use clap::Parser;
 use config::Config;
@@ -8,8 +10,9 @@ use ignore::WalkBuilder;
 use rayon::prelude::*;
 use report::Format;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -29,6 +32,31 @@ struct Cli {
     /// Output format
     #[arg(short, long, value_enum, default_value_t = Format::Text)]
     format: Format,
+
+    /// Apply automatic fixes in place (raw colors listed in `raw_colors.tokens`)
+    #[arg(long)]
+    fix: bool,
+}
+
+/// Lints one file. With `fix`, applies fixes, rewrites the file and returns
+/// the diagnostics that remain together with the number of fixes applied.
+fn lint_file(path: &Path, config: &Config, fix: bool) -> (Vec<report::Diagnostic>, usize) {
+    let Ok(source) = fs::read_to_string(path) else {
+        return (Vec::new(), 0);
+    };
+    let diagnostics = checker::check_file(path, &source, config);
+    if !fix || diagnostics.iter().all(|d| d.fix.is_none()) {
+        return (diagnostics, 0);
+    }
+    let (fixed, applied) = fix::apply(&source, &diagnostics);
+    if applied == 0 {
+        return (diagnostics, 0);
+    }
+    if let Err(err) = fs::write(path, &fixed) {
+        eprintln!("design-lint: could not write {}: {err}", path.display());
+        return (diagnostics, 0);
+    }
+    (checker::check_file(path, &fixed, config), applied)
 }
 
 fn is_supported_file(path: &std::path::Path) -> bool {
@@ -72,13 +100,16 @@ fn main() -> ExitCode {
         }
     }
 
+    let fixed_total = AtomicUsize::new(0);
     let mut diagnostics: Vec<_> = files
         .par_iter()
-        .flat_map(|path| match fs::read_to_string(path) {
-            Ok(source) => checker::check_file(path, &source, &config),
-            Err(_) => Vec::new(),
+        .flat_map(|path| {
+            let (diags, fixed) = lint_file(path, &config, cli.fix);
+            fixed_total.fetch_add(fixed, Ordering::Relaxed);
+            diags
         })
         .collect();
+    let fixed_total = fixed_total.into_inner();
 
     diagnostics.sort_by(|a, b| {
         a.file
@@ -91,9 +122,15 @@ fn main() -> ExitCode {
     let machine = cli.format != Format::Text;
     print!("{}", report::render(cli.format, &diagnostics));
 
+    let fixed_note = if fixed_total > 0 {
+        format!(" Fixed {fixed_total} issue(s).")
+    } else {
+        String::new()
+    };
+
     if diagnostics.is_empty() {
         let msg = format!(
-            "design-lint: 0 issues found across {} file(s).",
+            "design-lint: 0 issues found across {} file(s).{fixed_note}",
             files.len()
         );
         if machine {
@@ -104,7 +141,7 @@ fn main() -> ExitCode {
         ExitCode::SUCCESS
     } else {
         eprintln!(
-            "\ndesign-lint: {} issue(s) found across {} file(s).",
+            "\ndesign-lint: {} issue(s) found across {} file(s).{fixed_note}",
             diagnostics.len(),
             files.len()
         );

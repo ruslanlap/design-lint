@@ -1,9 +1,12 @@
 use crate::config::Config;
-use crate::report::Diagnostic;
+use crate::report::{Diagnostic, Fix};
+use crate::suppress;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElement, JSXElementName,
-    JSXExpression, JSXOpeningElement, StringLiteral, TemplateLiteral,
+    Argument, CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression,
+    ImportDeclaration, ImportExpression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue,
+    JSXElement, JSXElementName, JSXExpression, JSXOpeningElement, ObjectPropertyKind,
+    StringLiteral, TemplateLiteral,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
@@ -49,11 +52,91 @@ pub fn check_file(path: &Path, source: &str, config: &Config) -> Vec<Diagnostic>
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    match ext.as_str() {
+    let diagnostics = match ext.as_str() {
         "tsx" | "jsx" | "ts" | "js" => check_js_file(path, source, config),
         "css" | "scss" => check_css_file(path, source, config),
         _ => Vec::new(),
+    };
+    suppress::filter(source, diagnostics)
+}
+
+/// Case- and whitespace-insensitive form used to compare colors.
+fn color_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Finds raw colors in `text`, which starts at byte `base` of `source`.
+/// Colors listed in `raw_colors.allowlist` are skipped; those with an entry in
+/// `raw_colors.tokens` get an auto-fix.
+fn raw_color_diagnostics(
+    path: &Path,
+    source: &str,
+    text: &str,
+    base: usize,
+    config: &Config,
+    stylesheet: bool,
+) -> Vec<Diagnostic> {
+    let rule = &config.rules.raw_colors;
+    let mut out = Vec::new();
+    if !rule.enabled {
+        return out;
     }
+    let kinds = [
+        ("hex color", hex_color_re(), !rule.allow_hex),
+        ("color function", func_color_re(), true),
+    ];
+    for (kind, re, active) in kinds {
+        if !active {
+            continue;
+        }
+        for m in re.find_iter(text) {
+            let key = color_key(m.as_str());
+            if rule.allowlist.iter().any(|a| color_key(a) == key) {
+                continue;
+            }
+            let start = base + m.start();
+            let (line, column) = offset_to_line_col(source, start);
+            let token = rule
+                .tokens
+                .iter()
+                .find(|(raw, _)| color_key(raw) == key)
+                .map(|(_, replacement)| replacement.clone());
+            let (message, mut help) = if stylesheet {
+                (
+                    format!("Raw {kind} '{}' found in stylesheet", m.as_str()),
+                    "Use a design system color token (CSS variable) instead.".to_string(),
+                )
+            } else {
+                (
+                    format!("Raw {kind} '{}' is not allowed", m.as_str()),
+                    "Replace with a design system color token.".to_string(),
+                )
+            };
+            if let Some(t) = &token {
+                help = format!("Replace with {t} (auto-fixable with --fix).");
+            }
+            out.push(
+                Diagnostic::new(
+                    path.to_path_buf(),
+                    line,
+                    column,
+                    "raw-colors",
+                    message,
+                    help,
+                )
+                .with_fix(token.map(|replacement| Fix {
+                    start,
+                    end: base + m.end(),
+                    original: m.as_str().to_string(),
+                    replacement,
+                })),
+            );
+        }
+    }
+    out
 }
 
 /// Blanks out comments (`/* */`, and `//` when `line_comments` is set) with
@@ -112,32 +195,9 @@ fn check_css_file(path: &Path, source: &str, config: &Config) -> Vec<Diagnostic>
         .is_some_and(|e| e.eq_ignore_ascii_case("scss"));
     let masked = mask_css_comments(source, is_scss);
 
-    if !config.rules.raw_colors.allow_hex {
-        for m in hex_color_re().find_iter(&masked) {
-            let (line, column) = offset_to_line_col(source, m.start());
-            diagnostics.push(Diagnostic {
-                file: path.to_path_buf(),
-                line,
-                column,
-                rule: "raw-colors",
-                message: format!("Raw hex color '{}' found in stylesheet", m.as_str()),
-                help: "Use a design system color token (CSS variable) instead.".to_string(),
-            });
-        }
-    }
-
-    for m in func_color_re().find_iter(&masked) {
-        let (line, column) = offset_to_line_col(source, m.start());
-        diagnostics.push(Diagnostic {
-            file: path.to_path_buf(),
-            line,
-            column,
-            rule: "raw-colors",
-            message: format!("Raw color function '{}' found in stylesheet", m.as_str()),
-            help: "Use a design system color token (CSS variable) instead.".to_string(),
-        });
-    }
-
+    diagnostics.extend(raw_color_diagnostics(
+        path, source, &masked, 0, config, true,
+    ));
     diagnostics
 }
 
@@ -189,33 +249,81 @@ impl<'a> JsxLinter<'a> {
     }
 
     fn check_raw_colors_in_text(&mut self, text: &str, base_offset: usize) {
-        if !self.config.rules.raw_colors.enabled {
+        let found = raw_color_diagnostics(
+            &self.file,
+            self.source,
+            text,
+            base_offset,
+            self.config,
+            false,
+        );
+        self.diagnostics.extend(found);
+    }
+
+    fn check_forbidden_import(&mut self, module: &str, offset: usize) {
+        let rule = &self.config.rules.forbidden_imports;
+        if !rule.enabled {
             return;
         }
-        if !self.config.rules.raw_colors.allow_hex {
-            for m in hex_color_re().find_iter(text) {
-                let (line, column) = offset_to_line_col(self.source, base_offset + m.start());
-                self.diagnostics.push(Diagnostic {
-                    file: self.file.clone(),
-                    line,
-                    column,
-                    rule: "raw-colors",
-                    message: format!("Raw hex color '{}' is not allowed", m.as_str()),
-                    help: "Replace with a design system color token.".to_string(),
-                });
-            }
+        let Some(hit) = rule.forbidden.iter().find(|f| {
+            module == f.source
+                || module
+                    .strip_prefix(f.source.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        }) else {
+            return;
+        };
+        let (line, column) = offset_to_line_col(self.source, offset);
+        self.diagnostics.push(Diagnostic::new(
+            self.file.clone(),
+            line,
+            column,
+            "forbidden-imports",
+            format!("Import from '{module}' is not allowed"),
+            hit.message
+                .clone()
+                .unwrap_or_else(|| format!("Do not import '{}' directly.", hit.source)),
+        ));
+    }
+
+    /// `style` attribute check for the `no-inline-style` rule.
+    fn check_inline_style(&mut self, attr: &oxc_ast::ast::JSXAttribute<'_>) {
+        let rule = &self.config.rules.inline_styles;
+        if !rule.enabled {
+            return;
         }
-        for m in func_color_re().find_iter(text) {
-            let (line, column) = offset_to_line_col(self.source, base_offset + m.start());
-            self.diagnostics.push(Diagnostic {
-                file: self.file.clone(),
-                line,
-                column,
-                rule: "raw-colors",
-                message: format!("Raw color function '{}' is not allowed", m.as_str()),
-                help: "Replace with a design system color token.".to_string(),
-            });
+        let allowed = match &attr.value {
+            Some(JSXAttributeValue::ExpressionContainer(ec)) => match &ec.expression {
+                JSXExpression::ObjectExpression(obj) => {
+                    !obj.properties.is_empty()
+                        && obj.properties.iter().all(|p| match p {
+                            ObjectPropertyKind::ObjectProperty(p) => {
+                                p.key.static_name().is_some_and(|k| {
+                                    k.as_str().is_some_and(|k| {
+                                        rule.allow_properties.iter().any(|a| a == k)
+                                    })
+                                })
+                            }
+                            ObjectPropertyKind::MethodProperty(_)
+                            | ObjectPropertyKind::SpreadProperty(_) => false,
+                        })
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if allowed {
+            return;
         }
+        let (line, column) = offset_to_line_col(self.source, attr.span.start as usize);
+        self.diagnostics.push(Diagnostic::new(
+            self.file.clone(),
+            line,
+            column,
+            "no-inline-style",
+            "Inline style attribute is not allowed".to_string(),
+            "Use design system components or utility classes instead of `style`.".to_string(),
+        ));
     }
 
     fn check_one_off_values_in_text(&mut self, text: &str, base_offset: usize) {
@@ -229,14 +337,14 @@ impl<'a> JsxLinter<'a> {
                 continue;
             }
             let (line, column) = offset_to_line_col(self.source, base_offset + m.start());
-            self.diagnostics.push(Diagnostic {
-                file: self.file.clone(),
+            self.diagnostics.push(Diagnostic::new(
+                self.file.clone(),
                 line,
                 column,
-                rule: "one-off-values",
-                message: format!("Arbitrary one-off value '{}' is not allowed", token),
-                help: "Use a standard design system spacing/sizing scale token.".to_string(),
-            });
+                "one-off-values",
+                format!("Arbitrary one-off value '{}' is not allowed", token),
+                "Use a standard design system spacing/sizing scale token.".to_string(),
+            ));
         }
     }
 
@@ -284,12 +392,12 @@ impl<'a> JsxLinter<'a> {
                 if *count > limit.max_per_component {
                     let (line, column) =
                         offset_to_line_col(self.source, opening.span.start as usize);
-                    self.diagnostics.push(Diagnostic {
-                        file: self.file.clone(),
+                    self.diagnostics.push(Diagnostic::new(
+                        self.file.clone(),
                         line,
                         column,
-                        rule: "component-limits",
-                        message: format!(
+                        "component-limits",
+                        format!(
                             "Exceeded limit for <{} {}=\"{}\"> (found {}, max {})",
                             limit.component,
                             limit.prop_name,
@@ -297,14 +405,14 @@ impl<'a> JsxLinter<'a> {
                             *count,
                             limit.max_per_component
                         ),
-                        help: format!(
+                        format!(
                             "Use at most {} <{} {}=\"{}\"> per component scope.",
                             limit.max_per_component,
                             limit.component,
                             limit.prop_name,
                             limit.prop_value
                         ),
-                    });
+                    ));
                 }
             }
         }
@@ -339,14 +447,14 @@ impl<'a> Visit<'a> for JsxLinter<'a> {
             let tag = ident.name.as_str();
             if let Some(replacement) = self.config.rules.raw_html.replacements.get(tag) {
                 let (line, column) = offset_to_line_col(self.source, it.span.start as usize);
-                self.diagnostics.push(Diagnostic {
-                    file: self.file.clone(),
+                self.diagnostics.push(Diagnostic::new(
+                    self.file.clone(),
                     line,
                     column,
-                    rule: "raw-html",
-                    message: format!("Raw HTML element <{}> should not be used directly", tag),
-                    help: format!("Use the design system component <{}> instead.", replacement),
-                });
+                    "raw-html",
+                    format!("Raw HTML element <{}> should not be used directly", tag),
+                    format!("Use the design system component <{}> instead.", replacement),
+                ));
             }
         }
 
@@ -354,7 +462,68 @@ impl<'a> Visit<'a> for JsxLinter<'a> {
         walk::walk_jsx_opening_element(self, it);
     }
 
+    fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+        if let Some(module) = it.source.value.as_str() {
+            self.check_forbidden_import(module, it.source.span.start as usize);
+        }
+        walk::walk_import_declaration(self, it);
+    }
+
+    fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
+        if let Some(module) = it.source.value.as_str() {
+            self.check_forbidden_import(module, it.source.span.start as usize);
+        }
+        walk::walk_export_from_declaration(self, it);
+    }
+
+    fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
+        if let Some(module) = it.source.value.as_str() {
+            self.check_forbidden_import(module, it.source.span.start as usize);
+        }
+        walk::walk_export_all_declaration(self, it);
+    }
+
+    fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+        if let Expression::StringLiteral(src) = &it.source
+            && let Some(module) = src.value.as_str()
+        {
+            self.check_forbidden_import(module, src.span.start as usize);
+        }
+        walk::walk_import_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        let callee = match &it.callee {
+            Expression::Identifier(id) => Some(id.name.as_str()),
+            _ => None,
+        };
+        if callee == Some("require")
+            && let Some(Argument::StringLiteral(src)) = it.arguments.first()
+            && let Some(module) = src.value.as_str()
+        {
+            self.check_forbidden_import(module, src.span.start as usize);
+        }
+        // Strings passed to `cn(...)`, `clsx(...)`, `cva(...)` are class lists.
+        let is_class_fn = callee.is_some_and(|name| {
+            self.config
+                .rules
+                .one_off_values
+                .class_functions
+                .iter()
+                .any(|f| f == name)
+        });
+        let prev = self.in_class_attr;
+        if is_class_fn {
+            self.in_class_attr = true;
+        }
+        walk::walk_call_expression(self, it);
+        self.in_class_attr = prev;
+    }
+
     fn visit_jsx_attribute(&mut self, it: &oxc_ast::ast::JSXAttribute<'a>) {
+        if matches!(&it.name, JSXAttributeName::Identifier(i) if i.name.as_str() == "style") {
+            self.check_inline_style(it);
+        }
         let is_class = matches!(
             &it.name,
             JSXAttributeName::Identifier(ident)
@@ -490,5 +659,137 @@ mod tests {
         let diags = check_file(Path::new("Form.tsx"), src, &config);
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0].rule, "component-limits");
+    }
+
+    fn config_from(toml_src: &str) -> Config {
+        toml::from_str(toml_src).unwrap()
+    }
+
+    #[test]
+    fn class_helper_functions_are_checked() {
+        let config = Config::default();
+        let src = r#"
+            const base = cva("rounded p-[13px]");
+            export const A = () => <div className={cn("flex", cond && "mt-[7px]")} />;
+            const other = foo("p-[1px]");
+        "#;
+        let diags = check_file(Path::new("A.tsx"), src, &config);
+        let mut msgs: Vec<_> = diags.iter().map(|d| d.message.as_str()).collect();
+        msgs.sort();
+        assert_eq!(diags.len(), 2, "{msgs:?}");
+        assert!(msgs[0].contains("mt-[7px]") && msgs[1].contains("p-[13px]"));
+    }
+
+    #[test]
+    fn forbidden_imports_cover_all_import_forms() {
+        let config = config_from(
+            r#"
+            [[rules.forbidden_imports.forbidden]]
+            source = "@mui/material"
+            message = "Use @acme/ui"
+            "#,
+        );
+        let src = r#"
+            import { Button } from "@mui/material";
+            import Icon from "@mui/material/Icon";
+            import ok from "@mui/materialx";
+            export { X } from "@mui/material";
+            export * from "@mui/material/styles";
+            const a = require("@mui/material");
+            const b = import("@mui/material");
+        "#;
+        let diags = check_file(Path::new("a.ts"), src, &config);
+        assert_eq!(diags.len(), 6, "{diags:?}");
+        assert!(diags.iter().all(|d| d.rule == "forbidden-imports"));
+        assert_eq!(diags[0].help, "Use @acme/ui");
+        assert_eq!(diags[0].line, 2);
+    }
+
+    #[test]
+    fn inline_style_rule_is_opt_in_and_honors_allow_properties() {
+        let src = r#"
+            export const A = () => (
+                <div>
+                    <p style={{ color: "red" }} />
+                    <p style={{ width: pct }} />
+                    <p style={styles.x} />
+                    <p style={{ ...rest }} />
+                </div>
+            );
+        "#;
+        assert!(
+            check_file(Path::new("A.tsx"), src, &Config::default())
+                .iter()
+                .all(|d| d.rule != "no-inline-style")
+        );
+
+        let config = config_from(
+            r#"
+            [rules.inline_styles]
+            enabled = true
+            allow_properties = ["width"]
+            "#,
+        );
+        let lines: Vec<_> = check_file(Path::new("A.tsx"), src, &config)
+            .iter()
+            .filter(|d| d.rule == "no-inline-style")
+            .map(|d| d.line)
+            .collect();
+        assert_eq!(lines, vec![4, 6, 7]);
+    }
+
+    #[test]
+    fn raw_color_allowlist_is_normalized() {
+        let config = config_from(
+            r##"
+            [rules.raw_colors]
+            allowlist = ["#FFF", "rgb(0,0,0)"]
+            "##,
+        );
+        let css = ".a { color: #fff; background: rgb(0, 0, 0); border-color: #123456; }";
+        let diags = check_file(Path::new("s.css"), css, &config);
+        assert_eq!(diags.len(), 1);
+        assert!(diags[0].message.contains("#123456"));
+    }
+
+    #[test]
+    fn token_mapped_colors_are_fixable() {
+        let config = config_from(
+            r##"
+            [rules.raw_colors.tokens]
+            "#21201C" = "var(--color-ink)"
+            "##,
+        );
+        let css = "a { color: #21201c; border: 1px solid #abcdef; }";
+        let diags = check_file(Path::new("s.css"), css, &config);
+        assert_eq!(diags.len(), 2);
+        let (fixed, n) = crate::fix::apply(css, &diags);
+        assert_eq!(n, 1);
+        assert_eq!(
+            fixed,
+            "a { color: var(--color-ink); border: 1px solid #abcdef; }"
+        );
+
+        let tsx = r##"export const A = () => <div style={{ color: "#21201C" }} />;"##;
+        let diags = check_file(Path::new("A.tsx"), tsx, &config);
+        let (fixed, n) = crate::fix::apply(tsx, &diags);
+        assert_eq!(n, 1);
+        assert!(fixed.contains(r#"color: "var(--color-ink)""#), "{fixed}");
+    }
+
+    #[test]
+    fn fix_is_skipped_when_string_has_escapes_before_color() {
+        let config = config_from(
+            r##"
+            [rules.raw_colors.tokens]
+            "#fff" = "var(--w)"
+            "##,
+        );
+        // The `\u0041` escape shifts decoded offsets relative to the source.
+        let src = r##"const s = "\u0041\u0042 #fff";"##;
+        let diags = check_file(Path::new("a.ts"), src, &config);
+        let (fixed, n) = crate::fix::apply(src, &diags);
+        assert_eq!(n, 0);
+        assert_eq!(fixed, src);
     }
 }

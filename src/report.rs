@@ -2,6 +2,16 @@ use clap::ValueEnum;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+/// A mechanical text replacement that resolves a diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fix {
+    pub start: usize,
+    pub end: usize,
+    /// Text expected at `start..end`; the fix is skipped if the file differs.
+    pub original: String,
+    pub replacement: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub file: PathBuf,
@@ -10,6 +20,33 @@ pub struct Diagnostic {
     pub rule: &'static str,
     pub message: String,
     pub help: String,
+    pub fix: Option<Fix>,
+}
+
+impl Diagnostic {
+    pub fn new(
+        file: PathBuf,
+        line: usize,
+        column: usize,
+        rule: &'static str,
+        message: String,
+        help: String,
+    ) -> Self {
+        Self {
+            file,
+            line,
+            column,
+            rule,
+            message,
+            help,
+            fix: None,
+        }
+    }
+
+    pub fn with_fix(mut self, fix: Option<Fix>) -> Self {
+        self.fix = fix;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -73,13 +110,14 @@ fn render_json(diagnostics: &[Diagnostic]) -> Value {
                     "rule": d.rule,
                     "message": d.message,
                     "help": d.help,
+                    "fixable": d.fix.is_some(),
                 })
             })
             .collect(),
     )
 }
 
-const RULES: [(&str, &str); 4] = [
+const RULES: [(&str, &str); 6] = [
     ("raw-colors", "Hardcoded colors instead of design tokens"),
     ("one-off-values", "Arbitrary one-off utility values"),
     (
@@ -87,6 +125,8 @@ const RULES: [(&str, &str); 4] = [
         "Raw HTML element instead of a design system component",
     ),
     ("component-limits", "Component usage limit exceeded"),
+    ("forbidden-imports", "Import of a forbidden package"),
+    ("no-inline-style", "Inline style attribute"),
 ];
 
 fn render_sarif(diagnostics: &[Diagnostic]) -> Value {
@@ -174,6 +214,7 @@ mod tests {
             rule: "raw-html",
             message: "Raw HTML element <button> should not be used directly".into(),
             help: "Use <Button>.".into(),
+            fix: None,
         }]
     }
 
