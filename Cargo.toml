@@ -1,0 +1,21 @@
+[package]
+name = "design-lint"
+version = "0.1.0"
+edition = "2024"
+description = "Fast Rust linter for design system rules in TSX/JSX and CSS/SCSS files"
+license = "MIT"
+repository = "https://github.com/ruslanlap/design-lint"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+ignore = "0.4"
+oxc_allocator = "0.161"
+oxc_ast = "0.161"
+oxc_ast_visit = "0.161"
+oxc_parser = "0.161"
+oxc_span = "0.161"
+oxc_syntax = "0.161"
+rayon = "1"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"

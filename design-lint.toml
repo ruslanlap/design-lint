@@ -1,0 +1,21 @@
+[rules.raw_html]
+enabled = true
+replacements = { button = "Button", input = "Input", a = "Link" }
+
+[rules.one_off_values]
+enabled = true
+allow_arbitrary = false
+allowlist = []
+
+[rules.raw_colors]
+enabled = true
+allow_hex = false
+
+[rules.component_limits]
+enabled = true
+
+[[rules.component_limits.limits]]
+component = "Button"
+prop_name = "variant"
+prop_value = "primary"
+max_per_component = 1
