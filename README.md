@@ -94,8 +94,9 @@ With `json`, `sarif` and `github`, stdout carries only the report; the summary g
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: ruslanlap/design-lint@v1
+- uses: ruslanlap/design-lint@v0.1.0
   with:
+    version: '0.1.0'
     paths: src
     config: design-lint.toml   # default
     format: github             # default; annotates the PR diff
